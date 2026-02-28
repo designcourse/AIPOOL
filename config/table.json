@@ -1,0 +1,57 @@
+{
+  "pockets": [
+    {
+      "name": "top_left",
+      "x": 268,
+      "y": 167
+    },
+    {
+      "name": "top_center",
+      "x": 950,
+      "y": 151
+    },
+    {
+      "name": "top_right",
+      "x": 1628,
+      "y": 178
+    },
+    {
+      "name": "bottom_right",
+      "x": 1616,
+      "y": 868
+    },
+    {
+      "name": "bottom_center",
+      "x": 944,
+      "y": 882
+    },
+    {
+      "name": "bottom_left",
+      "x": 268,
+      "y": 855
+    }
+  ],
+  "pocket_radius": 40,
+  "rail_corners": [
+    {
+      "name": "top_left",
+      "x": 281,
+      "y": 178
+    },
+    {
+      "name": "top_right",
+      "x": 1622,
+      "y": 189
+    },
+    {
+      "name": "bottom_right",
+      "x": 1606,
+      "y": 860
+    },
+    {
+      "name": "bottom_left",
+      "x": 280,
+      "y": 846
+    }
+  ]
+}
