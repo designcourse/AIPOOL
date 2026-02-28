@@ -2,3 +2,5 @@ opencv-python
 torch
 torchvision
 numpy
+sounddevice
+faster-whisper

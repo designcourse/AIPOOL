@@ -31,7 +31,7 @@
       "y": 855
     }
   ],
-  "pocket_radius": 40,
+  "pocket_radius": 30,
   "rail_corners": [
     {
       "name": "top_left",

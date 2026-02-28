@@ -8,12 +8,17 @@ Usage:
 """
 
 import argparse
+import copy
 import json
 import os
+import queue
+import threading
+import time
 from collections import deque
 
 import cv2
 import numpy as np
+import sounddevice as sd
 import torch
 from torchvision import transforms
 
@@ -238,6 +243,92 @@ class GameState:
         self.prev_positions = {}  # for stability check
         self.motion_threshold = 20  # px movement to consider "in motion"
         self.last_event = ""
+        self.ball_in_hand = False
+        self._undo_stack = []  # list of state snapshots, max 5
+        self._ghost_balls = set()  # balls logically on-table but invisible to tracker
+
+    def handle_voice_command(self, command):
+        """Dispatch a voice/keyboard command. Returns description string."""
+        if command == "foul":
+            self._save_undo_snapshot()
+            self._switch_player()
+            self.ball_in_hand = True
+            self.state = "idle"
+            self.settle_count = 0
+            msg = f"FOUL — Player {self.current_player} ball in hand"
+            self.last_event = msg
+            print(msg)
+            return msg
+        elif command == "ball_in_hand":
+            self.ball_in_hand = True
+            self.state = "idle"
+            self.settle_count = 0
+            msg = f"Ball in hand — Player {self.current_player}"
+            self.last_event = msg
+            print(msg)
+            return msg
+        elif command == "new_game":
+            self._save_undo_snapshot()
+            self.reset()
+            return "NEW GAME"
+        elif command == "undo":
+            if self._undo():
+                msg = f"UNDO — Player {self.current_player}'s turn"
+                self.last_event = msg
+                print(msg)
+                return msg
+            return "Nothing to undo"
+        return ""
+
+    def _save_undo_snapshot(self):
+        """Deep-copy current state onto the undo stack (max 5)."""
+        snapshot = {
+            "current_player": self.current_player,
+            "scores": copy.deepcopy(self.scores),
+            "ball_status": copy.deepcopy(self.ball_status),
+            "state": self.state,
+            "before_balls": set(self.before_balls),
+            "before_positions": dict(self.before_positions),
+            "last_positions": dict(self.last_positions),
+            "last_event": self.last_event,
+            "ball_in_hand": self.ball_in_hand,
+        }
+        self._undo_stack.append(snapshot)
+        if len(self._undo_stack) > 5:
+            self._undo_stack.pop(0)
+
+    def _undo(self):
+        """Pop and restore last snapshot. Returns True if successful."""
+        if not self._undo_stack:
+            return False
+        snapshot = self._undo_stack.pop()
+        prev_ball_status = self.ball_status
+        self.current_player = snapshot["current_player"]
+        self.scores = snapshot["scores"]
+        self.ball_status = snapshot["ball_status"]
+        self.state = "idle"
+        self.before_balls = set()
+        self.before_positions = {}
+        self.last_positions = snapshot["last_positions"]
+        self.last_event = snapshot["last_event"]
+        self.ball_in_hand = snapshot["ball_in_hand"]
+        self.settle_count = 0
+        self.prev_positions = {}
+        # Track balls that were pocketed but are now restored to on_table.
+        # These are invisible to the tracker (hanging in pocket) but should
+        # count as pocketed when the next real shot is processed.
+        self._ghost_balls = set()
+        for label, (status, _) in self.ball_status.items():
+            if status == "on_table":
+                prev = prev_ball_status.get(label)
+                if prev and prev[0] == "pocketed":
+                    self._ghost_balls.add(label)
+        if self._ghost_balls:
+            # Undoing a false pocket means the shot was actually a miss —
+            # switch turns so the other player is up.
+            self._switch_player()
+            print(f"Ghost balls (on-table but invisible): {self._ghost_balls}")
+        return True
 
     def update(self, tracker, frame):
         """Run the shot detection state machine each frame.
@@ -248,6 +339,30 @@ class GameState:
         """
         current_labels = tracker.get_confirmed_labels()
         current_positions = tracker.get_confirmed_positions()
+
+        # Ball-in-hand mode: ignore cue ball for all comparisons.
+        if self.ball_in_hand:
+            current_labels = current_labels - {"0"}
+            current_positions = {k: v for k, v in current_positions.items() if k != "0"}
+            # Check if non-cue balls moved (= real shot taken).
+            if self._check_motion(current_positions):
+                self.ball_in_hand = False
+                self.state = "settling"
+                self.settle_count = 0
+                self.prev_positions = {}
+                print("Ball in hand ended — shot detected")
+            # While in ball-in-hand, skip normal state machine.
+            for label, pos in current_positions.items():
+                self.last_positions[label] = pos
+            for label in current_labels:
+                if label not in self.ball_status:
+                    self.ball_status[label] = ("on_table", None)
+            if self.ball_in_hand:
+                # Keep updating before snapshot so we don't false-trigger.
+                self.before_balls = set(current_labels)
+                self.before_positions = dict(current_positions)
+                return
+
         obstructed = is_table_obstructed(frame, self.table_config)
 
         # Update last known positions for all visible balls.
@@ -263,7 +378,7 @@ class GameState:
             balls_missing = self.before_balls and (self.before_balls - current_labels)
             balls_moving = self._check_motion(current_positions)
 
-            if obstructed or balls_missing or balls_moving:
+            if self.before_balls and (obstructed or balls_missing or balls_moving):
                 # Shot detected — lock in before snapshot, transition.
                 if obstructed:
                     self.state = "shooting"
@@ -276,6 +391,8 @@ class GameState:
                 # Table is quiet — keep updating the "before" snapshot.
                 self.before_balls = set(current_labels)
                 self.before_positions = dict(current_positions)
+                # If a ghost ball reappeared to the tracker, it's no longer a ghost.
+                self._ghost_balls -= current_labels
 
         elif self.state == "shooting":
             if not obstructed:
@@ -297,6 +414,7 @@ class GameState:
             self.prev_positions = dict(current_positions)
 
             if self.settle_count >= self.settle_threshold:
+                self._save_undo_snapshot()
                 self._process_shot(current_labels)
                 # Reset snapshots to post-shot table state so we don't
                 # re-trigger on the same pocketed balls.
@@ -332,6 +450,12 @@ class GameState:
         """Compare before/after snapshots, update scores, switch turns."""
         after_balls = set(current_balls)
         pocketed = self.before_balls - after_balls
+        # Ghost balls: restored by undo but still invisible to tracker.
+        # If they're still not visible after a real shot, they're pocketed.
+        if self._ghost_balls:
+            still_missing = self._ghost_balls - after_balls
+            pocketed = pocketed | still_missing
+            self._ghost_balls.clear()
 
         # Determine pocket names for pocketed balls (best-effort).
         pocketed_info = []
@@ -374,7 +498,7 @@ class GameState:
             return "undetermined"
 
         cx, cy = self.last_positions[label]
-        radius = self.table_config["pocket_radius"] * 2.5
+        radius = self.table_config["pocket_radius"] * 1.5
         best_name = "undetermined"
         best_dist = float("inf")
 
@@ -408,6 +532,9 @@ class GameState:
         self.settle_count = 0
         self.prev_positions = {}
         self.last_event = "New game started"
+        self.ball_in_hand = False
+        self._undo_stack = []
+        self._ghost_balls = set()
         # Clear the obstruction cache so it rebuilds.
         _obstruction_cache.clear()
         print("--- New game started ---")
@@ -557,14 +684,56 @@ def draw_bottom_bar(frame, game):
     cv2.putText(frame, state_text, (fw - 150, y0 + 22), font, 0.5,
                 state_colors.get(game.state, (200, 200, 200)), 1)
 
+    # Ball-in-hand indicator.
+    if game.ball_in_hand:
+        bih_text = "[BALL IN HAND]"
+        cv2.putText(frame, bih_text, (fw - 350, y0 + 22), font, 0.6, (0, 0, 255), 2)
+
     # Last event.
     if game.last_event:
         cv2.putText(frame, game.last_event, (15, y0 + 42), font, 0.5, (200, 200, 200), 1)
 
 
+def draw_flash_overlay(frame, text, elapsed, duration=2.0):
+    """Draw centered fading text overlay for command confirmation."""
+    if elapsed >= duration:
+        return
+    alpha = max(0.0, 1.0 - elapsed / duration)
+    fh, fw = frame.shape[:2]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = 1.5
+    thickness = 3
+    (tw, th), _ = cv2.getTextSize(text, font, font_scale, thickness)
+    x = (fw - tw) // 2
+    y = (fh + th) // 2
+
+    overlay = frame.copy()
+    pad = 20
+    cv2.rectangle(overlay, (x - pad, y - th - pad), (x + tw + pad, y + pad), (0, 0, 0), -1)
+    cv2.addWeighted(overlay, 0.6 * alpha, frame, 1.0 - 0.6 * alpha, 0, frame)
+    color = (0, 255, 255)
+    # Modulate text brightness by alpha.
+    color = tuple(int(c * alpha) for c in color)
+    cv2.putText(frame, text, (x, y), font, font_scale, color, thickness)
+
+
+def play_beep(freq=880, duration_ms=150, volume=0.3):
+    """Play a short beep via sounddevice, non-blocking."""
+    def _beep():
+        try:
+            sr = 44100
+            t = np.linspace(0, duration_ms / 1000, int(sr * duration_ms / 1000), False)
+            tone = volume * np.sin(2 * np.pi * freq * t).astype(np.float32)
+            sd.play(tone, sr)
+        except Exception:
+            pass  # Audio failure is non-critical.
+    threading.Thread(target=_beep, daemon=True).start()
+
+
 def main():
     parser = argparse.ArgumentParser(description="Real-time ball detection + classification")
     parser.add_argument("--camera", type=int, default=0, help="Camera index")
+    parser.add_argument("--mic", type=int, default=None, help="Audio input device index for voice commands")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -610,13 +779,30 @@ def main():
     tracker = BallTracker()
     game = GameState(table_config)
 
+    # Voice command setup.
+    voice_queue = queue.Queue()
+    voice_listener = None
+    try:
+        from voice import VoiceCommandListener
+        voice_listener = VoiceCommandListener(voice_queue, model_size="base", device="cuda",
+                                                mic_device=args.mic)
+        if not voice_listener.start():
+            print("Voice commands disabled (mic/model issue). Keyboard fallbacks active.")
+            voice_listener = None
+    except Exception as e:
+        print(f"Voice commands disabled ({e}). Keyboard fallbacks active.")
+
     # Colors for display.
     BOX_COLOR = (0, 255, 0)
     TEXT_BG = (0, 0, 0)
     POCKET_COLOR = (0, 0, 255)
     RAIL_COLOR = (0, 255, 255)
 
-    print("\nRunning... Press Q to quit, N for new game.\n")
+    # Flash overlay state.
+    flash_text = ""
+    flash_start = 0.0
+
+    print("\nRunning... Press Q to quit, N for new game, F for foul, B for ball-in-hand, U for undo.\n")
 
     while True:
         ret, frame = cap.read()
@@ -637,6 +823,22 @@ def main():
 
         # Update game state machine.
         game.update(tracker, frame)
+
+        # Poll voice commands.
+        while True:
+            try:
+                vcmd = voice_queue.get_nowait()
+                cmd_str = vcmd.command.value
+                msg = game.handle_voice_command(cmd_str)
+                if cmd_str == "new_game":
+                    tracker = BallTracker()
+                if msg:
+                    flash_text = msg
+                    flash_start = time.time()
+                    play_beep()
+                    print(f"Voice: [{cmd_str}] \"{vcmd.raw_text}\"")
+            except queue.Empty:
+                break
 
         # Draw ball overlays.
         for (x, y, w, h, label, conf, tid) in tracked:
@@ -673,15 +875,43 @@ def main():
         draw_ball_status_panel(frame, game)
         draw_bottom_bar(frame, game)
 
+        # Draw flash overlay if active.
+        if flash_text:
+            elapsed = time.time() - flash_start
+            if elapsed < 2.0:
+                draw_flash_overlay(frame, flash_text, elapsed)
+            else:
+                flash_text = ""
+
         cv2.imshow("Pool Ball Detector", frame)
 
         key = cv2.waitKey(1) & 0xFF
         if key in (ord("q"), ord("Q")):
             break
         elif key in (ord("n"), ord("N")):
-            game.reset()
+            msg = game.handle_voice_command("new_game")
             tracker = BallTracker()
+            flash_text = msg
+            flash_start = time.time()
+            play_beep()
+        elif key in (ord("f"), ord("F")):
+            msg = game.handle_voice_command("foul")
+            flash_text = msg
+            flash_start = time.time()
+            play_beep()
+        elif key in (ord("b"), ord("B")):
+            msg = game.handle_voice_command("ball_in_hand")
+            flash_text = msg
+            flash_start = time.time()
+            play_beep()
+        elif key in (ord("u"), ord("U")):
+            msg = game.handle_voice_command("undo")
+            flash_text = msg
+            flash_start = time.time()
+            play_beep()
 
+    if voice_listener:
+        voice_listener.stop()
     cap.release()
     cv2.destroyAllWindows()
 
