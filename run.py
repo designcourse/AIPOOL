@@ -1,7 +1,7 @@
-"""Real-time pool ball detection and classification.
+"""Real-time pool ball detection and tracking.
 
-Opens the webcam, detects balls on the blue felt, classifies them using
-the trained model, and displays labeled overlays with temporal smoothing.
+Opens the webcam, detects and classifies balls using YOLOv8, and
+displays labeled overlays with temporal smoothing.
 
 Usage:
     python run.py [--camera 0]
@@ -19,10 +19,36 @@ from collections import deque
 import cv2
 import numpy as np
 import sounddevice as sd
-import torch
-from torchvision import transforms
+from datetime import datetime
 
 from detect import detect_balls
+
+
+class ReplayBuffer:
+    """Rolling frame buffer that saves replays around shot events."""
+
+    def __init__(self, max_frames=300):
+        self.buffer = deque(maxlen=max_frames)
+
+    def add_frame(self, frame):
+        self.buffer.append(frame.copy())
+
+    def save(self, path, fps=30):
+        """Save buffer contents to AVI in a background thread."""
+        frames = list(self.buffer)
+        if not frames:
+            return
+
+        def _write():
+            h, w = frames[0].shape[:2]
+            fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+            writer = cv2.VideoWriter(path, fourcc, fps, (w, h))
+            for f in frames:
+                writer.write(f)
+            writer.release()
+            print(f"Replay saved: {path}")
+
+        threading.Thread(target=_write, daemon=True).start()
 
 
 def load_table_config():
@@ -34,36 +60,113 @@ def load_table_config():
         return json.load(f)
 
 
-_obstruction_cache = {}
+_person_model = None
+_rail_polygon_cache = None
+_rail_mask_cache = None
 
 
-def is_table_obstructed(frame, table_config):
-    """Check if a person/arm/cue is over the playing surface.
+def _get_person_model():
+    """Load COCO-pretrained YOLOv8n for person detection (cached)."""
+    global _person_model
+    if _person_model is None:
+        from ultralytics import YOLO
+        _person_model = YOLO("yolov8n.pt")  # downloads automatically if missing
+        print("Loaded person detection model (yolov8n COCO)")
+    return _person_model
 
-    Compares blue felt coverage within the rail boundary against a
-    threshold.  If significantly less felt is visible than expected,
-    something is blocking the view.
+
+def _get_rail_polygon(table_config):
+    """Get cached rail boundary polygon for overlap checks."""
+    global _rail_polygon_cache
+    if _rail_polygon_cache is None and table_config is not None:
+        corners = table_config["rail_corners"]
+        _rail_polygon_cache = np.array(
+            [(c["x"], c["y"]) for c in corners], dtype=np.int32
+        )
+    return _rail_polygon_cache
+
+
+def _get_rail_mask(table_config, shape):
+    """Get cached rail boundary mask for felt coverage check."""
+    global _rail_mask_cache
+    if _rail_mask_cache is None and table_config is not None:
+        corners = table_config["rail_corners"]
+        pts = np.array([(c["x"], c["y"]) for c in corners], dtype=np.int32)
+        mask = np.zeros(shape[:2], dtype=np.uint8)
+        cv2.fillPoly(mask, [pts], 255)
+        _rail_mask_cache = (mask, cv2.countNonZero(mask))
+    return _rail_mask_cache
+
+
+def detect_persons(frame, table_config):
+    """Detect persons overlapping the table. Returns list of (x1, y1, x2, y2, conf, overlaps_table)."""
+    if table_config is None or frame is None:
+        return []
+
+    model = _get_person_model()
+    rail_poly = _get_rail_polygon(table_config)
+    if rail_poly is None:
+        return []
+
+    rail_poly_f = rail_poly.reshape(-1, 1, 2).astype(np.float32)
+    results = model(frame, verbose=False, classes=[0], conf=0.25)
+
+    persons = []
+    for result in results:
+        boxes = result.boxes
+        if boxes is None:
+            continue
+        for i in range(len(boxes)):
+            x1, y1, x2, y2 = boxes.xyxy[i].cpu().numpy().astype(int)
+            conf = float(boxes.conf[i].item())
+            # Check if person bbox overlaps the rail boundary.
+            overlaps = False
+            for px, py in [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]:
+                if cv2.pointPolygonTest(rail_poly_f, (float(px), float(py)), False) >= 0:
+                    overlaps = True
+                    break
+            if not overlaps:
+                for rx, ry in rail_poly:
+                    if x1 <= rx <= x2 and y1 <= ry <= y2:
+                        overlaps = True
+                        break
+            persons.append((x1, y1, x2, y2, conf, overlaps))
+
+    return persons
+
+
+def check_felt_coverage(frame, table_config):
+    """Fallback obstruction check via felt color coverage. Returns felt ratio."""
+    if table_config is None or frame is None:
+        return 1.0
+    mask_data = _get_rail_mask(table_config, frame.shape)
+    if mask_data is None:
+        return 1.0
+    mask, total = mask_data
+    from detect import FELT_HSV_LOW, FELT_HSV_HIGH
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    felt = cv2.inRange(hsv, FELT_HSV_LOW, FELT_HSV_HIGH)
+    felt = cv2.bitwise_and(felt, mask)
+    return cv2.countNonZero(felt) / total
+
+
+def is_table_obstructed(frame, table_config, person_detections=None):
+    """Check if the table is obstructed by a person or large occlusion.
+
+    Uses YOLO person detection as primary, felt coverage as fallback.
     """
     if table_config is None or frame is None:
         return False
 
-    # Build and cache the rail boundary mask.
-    if "rail_mask" not in _obstruction_cache:
-        corners = table_config["rail_corners"]
-        pts = np.array([(c["x"], c["y"]) for c in corners], dtype=np.int32)
-        mask = np.zeros(frame.shape[:2], dtype=np.uint8)
-        cv2.fillPoly(mask, [pts], 255)
-        _obstruction_cache["rail_mask"] = mask
-        _obstruction_cache["rail_total"] = cv2.countNonZero(mask)
+    # Primary: YOLO person detection.
+    if person_detections is None:
+        person_detections = detect_persons(frame, table_config)
+    if any(overlaps for _, _, _, _, _, overlaps in person_detections):
+        return True
 
-    from detect import FELT_HSV_LOW, FELT_HSV_HIGH
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    felt = cv2.inRange(hsv, FELT_HSV_LOW, FELT_HSV_HIGH)
-    felt = cv2.bitwise_and(felt, _obstruction_cache["rail_mask"])
-    felt_pixels = cv2.countNonZero(felt)
-
-    felt_ratio = felt_pixels / _obstruction_cache["rail_total"]
-    return felt_ratio < 0.85
+    # Fallback: felt coverage (catches arms/cues that YOLO misses from overhead).
+    felt_ratio = check_felt_coverage(frame, table_config)
+    return felt_ratio < 0.80
 
 
 class BallTracker:
@@ -88,7 +191,8 @@ class BallTracker:
         """
         # Compute centroids of new detections.
         new_centroids = []
-        for (x, y, w, h, _) in detections:
+        for det in detections:
+            x, y, w, h = det[:4]
             new_centroids.append((x + w // 2, y + h // 2))
 
         # If no existing tracks, register all.
@@ -207,27 +311,46 @@ class BallTracker:
 
         return best_name, avg_conf * vote_ratio
 
-    def get_confirmed_labels(self):
-        """Return set of confirmed ball labels (excluding '?')."""
+    def get_confirmed_labels(self, min_confidence=0.5):
+        """Return set of confirmed ball labels (excluding '?' and low-conf)."""
         labels = set()
         for tid in self.tracked:
-            label, _ = self._get_label(tid)
-            if label != "?":
+            label, conf = self._get_label(tid)
+            if label != "?" and conf >= min_confidence:
                 labels.add(label)
         return labels
 
-    def get_confirmed_positions(self):
+    def get_confirmed_positions(self, min_confidence=0.5):
         """Return dict of confirmed label -> (cx, cy)."""
         positions = {}
         for tid in self.tracked:
-            label, _ = self._get_label(tid)
-            if label != "?":
+            label, conf = self._get_label(tid)
+            if label != "?" and conf >= min_confidence:
                 positions[label] = (self.tracked[tid]["cx"], self.tracked[tid]["cy"])
         return positions
 
 
 class GameState:
-    """Manages scoring, turns, and shot detection via snapshot comparison."""
+    """9-ball game engine with identity resolution and proper rules.
+
+    Identity resolution: detections of already-pocketed balls are remapped
+    to their most likely actual identity (e.g., ball 1 pocketed → a "1"
+    detection is actually ball 9, since both are yellow).
+
+    9-ball rules:
+    - Balls 1-9, pocketed in any order as long as lowest is contacted first.
+    - Make a ball (no scratch) → keep shooting.
+    - Miss → turn switches.
+    - Scratch → turn switches, ball in hand for opponent.
+    - Scratch + pocketed 9 → 9 is spotted back, other balls stay down.
+    - Pocket the 9 legally → current player wins.
+    """
+
+    # Balls that YOLO commonly confuses (same base color).
+    CONFUSED_PAIRS = {
+        "1": "9", "9": "1",  # both yellow
+        "3": "7", "7": "3",  # both dark red/maroon
+    }
 
     def __init__(self, table_config):
         self.table_config = table_config
@@ -239,13 +362,177 @@ class GameState:
         self.before_positions = {}  # positions snapshot before shot
         self.last_positions = {}  # label -> (cx, cy) for last known position
         self.settle_count = 0
-        self.settle_threshold = 30  # ~1s at 30fps
+        self.settle_threshold = 45  # ~1.5s at 30fps
         self.prev_positions = {}  # for stability check
         self.motion_threshold = 20  # px movement to consider "in motion"
         self.last_event = ""
         self.ball_in_hand = False
         self._undo_stack = []  # list of state snapshots, max 5
         self._ghost_balls = set()  # balls logically on-table but invisible to tracker
+        self.clear_count = 0  # consecutive frames with no obstruction
+        self.clear_threshold = 30  # ~1s at 30fps before leaving "shooting"
+        self.game_over = False
+        self.winner = None
+        # Per-shot tracking (reset each shot cycle).
+        self.first_contact = None       # first non-cue ball to move
+        self._prev_shot_labels = None   # labels from previous frame during shot
+        self.mid_shot_pocketed = set()  # balls pocketed mid-shot (real-time)
+        self.pending_events = []        # events for main loop (sounds/announcements)
+        self.foul_type = None           # "wrong_ball" if wrong ball contacted first
+
+    def _reset_shot_tracking(self):
+        """Reset per-shot tracking fields."""
+        self.first_contact = None
+        self._prev_shot_labels = None
+        self.mid_shot_pocketed = set()
+        self.foul_type = None
+
+    # --- Identity Resolution ---
+
+    def _resolve_label(self, label):
+        """Correct a single ball label against known game state.
+
+        Returns corrected label, or None if the detection should be dropped.
+        """
+        if label in ("?", "0"):
+            return label
+
+        pocketed = {l for l, (s, _) in self.ball_status.items() if s == "pocketed"}
+        if label not in pocketed:
+            return label  # Label is valid, no correction needed.
+
+        # This label is already pocketed. Check confused pair.
+        alt = self.CONFUSED_PAIRS.get(label)
+        if alt:
+            alt_status = self.ball_status.get(alt)
+            if not alt_status or alt_status[0] == "on_table":
+                return alt  # Swap to the confused pair.
+
+        return None  # No valid alternative — drop this detection.
+
+    def resolve_tracked(self, tracked):
+        """Correct labels in tracker output for display and game logic.
+
+        Returns corrected list + a remap dict {old_label: new_label}.
+        """
+        resolved = []
+        seen_labels = {}  # label -> index in resolved list
+
+        for (x, y, w, h, label, conf, tid) in tracked:
+            new_label = self._resolve_label(label)
+            if new_label is None:
+                continue
+
+            # Deduplicate: if we already have this label, keep higher confidence.
+            if new_label in seen_labels:
+                prev_idx = seen_labels[new_label]
+                prev_conf = resolved[prev_idx][5]
+                if conf > prev_conf:
+                    resolved[prev_idx] = None  # remove the weaker one
+                    seen_labels[new_label] = len(resolved)
+                else:
+                    continue  # this one is weaker, drop it
+
+            seen_labels[new_label] = len(resolved)
+            resolved.append((x, y, w, h, new_label, conf, tid))
+
+        return [r for r in resolved if r is not None]
+
+    def _resolve_labels_and_positions(self, labels, positions):
+        """Resolve identity conflicts in labels/positions from tracker."""
+        pocketed = {l for l, (s, _) in self.ball_status.items() if s == "pocketed"}
+        resolved_labels = set()
+        resolved_positions = {}
+
+        for label in labels:
+            new_label = self._resolve_label(label)
+            if new_label is not None and new_label not in resolved_labels:
+                resolved_labels.add(new_label)
+                if label in positions:
+                    resolved_positions[new_label] = positions[label]
+
+        return resolved_labels, resolved_positions
+
+    @property
+    def target_ball(self):
+        """Lowest numbered ball still on the table (the required contact ball)."""
+        on_table = [
+            int(l) for l, (s, _) in self.ball_status.items()
+            if s == "on_table" and l != "0" and l.isdigit()
+        ]
+        return str(min(on_table)) if on_table else None
+
+    # --- Real-Time Shot Event Detection ---
+
+    def _detect_shot_events(self, current_labels, current_positions):
+        """Detect first contact and mid-shot pocketing in real-time.
+
+        Called each frame during "shooting" and "settling" states.
+        Only performs actual detection during settling — during shooting the
+        person's body occludes the table making detections unreliable.
+        """
+        if self.state != "settling":
+            return
+
+        # --- First contact detection ---
+        # Consider both balls that moved AND balls that disappeared (pocketed
+        # fast) as candidates.  Use distance-to-cue from before_positions as
+        # tiebreaker since that's the ball the cue most likely struck first.
+        if self.first_contact is None and self.before_positions:
+            cue_before = self.before_positions.get("0")
+            candidates = []
+
+            # Balls still visible but moved from before-shot position.
+            for label, (cx, cy) in current_positions.items():
+                if label == "0":
+                    continue
+                if label in self.before_positions:
+                    bx, by = self.before_positions[label]
+                    dist = np.sqrt((cx - bx) ** 2 + (cy - by) ** 2)
+                    if dist >= self.motion_threshold:
+                        candidates.append(label)
+
+            # Balls that disappeared entirely (pocketed before settling).
+            already_pocketed = {l for l, (s, _) in self.ball_status.items() if s == "pocketed"}
+            for label in self.before_positions:
+                if label == "0":
+                    continue
+                if label not in current_labels and label not in already_pocketed and label not in candidates:
+                    candidates.append(label)
+
+            if candidates:
+                if cue_before and len(candidates) > 1:
+                    # Tiebreaker: ball closest to where the cue ball started.
+                    cbx, cby = cue_before
+                    def dist_to_cue(lbl):
+                        bx, by = self.before_positions[lbl]
+                        return np.sqrt((bx - cbx) ** 2 + (by - cby) ** 2)
+                    self.first_contact = min(candidates, key=dist_to_cue)
+                else:
+                    self.first_contact = candidates[0]
+
+                target = self.target_ball
+                print(f"First contact: Ball {self.first_contact} (target: {target})")
+
+                if target and self.first_contact != target:
+                    self.foul_type = "wrong_ball"
+                    self.pending_events.append("wrong_ball_foul")
+                    print(f"FOUL — Hit Ball {self.first_contact} instead of Ball {target}")
+
+        # --- Mid-shot pocketing detection ---
+        # Track balls disappearing frame-to-frame during settling.
+        if self._prev_shot_labels is not None:
+            pocketed_set = {l for l, (s, _) in self.ball_status.items() if s == "pocketed"}
+            just_gone = self._prev_shot_labels - current_labels - pocketed_set - self.mid_shot_pocketed
+            for label in just_gone:
+                if label == "0":
+                    continue  # Scratch handled separately in _process_shot.
+                self.mid_shot_pocketed.add(label)
+                if self.first_contact and label != self.first_contact:
+                    self.pending_events.append(("combo", label))
+                    print(f"COMBO — Ball {label} pocketed off Ball {self.first_contact}")
+
+        self._prev_shot_labels = set(current_labels)
 
     def handle_voice_command(self, command):
         """Dispatch a voice/keyboard command. Returns description string."""
@@ -330,18 +617,25 @@ class GameState:
             print(f"Ghost balls (on-table but invisible): {self._ghost_balls}")
         return True
 
-    def update(self, tracker, frame):
+    def update(self, tracker, frame, person_detections=None):
         """Run the shot detection state machine each frame.
 
         Args:
             tracker: BallTracker instance (for confirmed labels/positions).
             frame: Current BGR frame (for obstruction check).
+            person_detections: Pre-computed person detections (avoids re-running).
         """
         current_labels = tracker.get_confirmed_labels()
         current_positions = tracker.get_confirmed_positions()
 
+        # Resolve identity conflicts (e.g., pocketed ball 1 detected = actually ball 9).
+        current_labels, current_positions = self._resolve_labels_and_positions(
+            current_labels, current_positions
+        )
+
         # Ball-in-hand mode: ignore cue ball for all comparisons.
         if self.ball_in_hand:
+            cue_pos = current_positions.get("0")  # save before filtering
             current_labels = current_labels - {"0"}
             current_positions = {k: v for k, v in current_positions.items() if k != "0"}
             # Check if non-cue balls moved (= real shot taken).
@@ -350,6 +644,11 @@ class GameState:
                 self.state = "settling"
                 self.settle_count = 0
                 self.prev_positions = {}
+                self._reset_shot_tracking()
+                # Inject cue ball position for first-contact tiebreaker.
+                if cue_pos:
+                    self.before_positions["0"] = cue_pos
+                    self.before_balls.add("0")
                 print("Ball in hand ended — shot detected")
             # While in ball-in-hand, skip normal state machine.
             for label, pos in current_positions.items():
@@ -363,7 +662,7 @@ class GameState:
                 self.before_positions = dict(current_positions)
                 return
 
-        obstructed = is_table_obstructed(frame, self.table_config)
+        obstructed = is_table_obstructed(frame, self.table_config, person_detections)
 
         # Update last known positions for all visible balls.
         for label, pos in current_positions.items():
@@ -380,6 +679,7 @@ class GameState:
 
             if self.before_balls and (obstructed or balls_missing or balls_moving):
                 # Shot detected — lock in before snapshot, transition.
+                self._reset_shot_tracking()
                 if obstructed:
                     self.state = "shooting"
                 else:
@@ -389,22 +689,35 @@ class GameState:
                     self.prev_positions = {}
             else:
                 # Table is quiet — keep updating the "before" snapshot.
-                self.before_balls = set(current_labels)
-                self.before_positions = dict(current_positions)
+                # Exclude balls already marked as pocketed (prevents re-pocketing
+                # from tracker flicker / false positives).
+                pocketed_labels = {l for l, (s, _) in self.ball_status.items() if s == "pocketed"}
+                self.before_balls = set(current_labels) - pocketed_labels
+                self.before_positions = {k: v for k, v in current_positions.items() if k not in pocketed_labels}
                 # If a ghost ball reappeared to the tracker, it's no longer a ghost.
                 self._ghost_balls -= current_labels
 
         elif self.state == "shooting":
-            if not obstructed:
-                self.state = "settling"
-                self.settle_count = 0
-                self.prev_positions = {}
+            if obstructed:
+                self.clear_count = 0  # reset — still obstructed
+            else:
+                self.clear_count += 1
+                if self.clear_count >= self.clear_threshold:
+                    # Sustained clear for ~1s — safe to transition.
+                    self.state = "settling"
+                    self.settle_count = 0
+                    self.prev_positions = {}
+                    self.clear_count = 0
 
         elif self.state == "settling":
             if obstructed:
                 # Player leaned back over table.
                 self.state = "shooting"
+                self.clear_count = 0
                 return
+
+            # Detect first contact + mid-shot pocketing in real-time.
+            self._detect_shot_events(current_labels, current_positions)
 
             if self._check_stable(current_positions):
                 self.settle_count += 1
@@ -414,6 +727,21 @@ class GameState:
             self.prev_positions = dict(current_positions)
 
             if self.settle_count >= self.settle_threshold:
+                # Check if anything changed from the before snapshot.
+                # If no balls missing and none moved, this was a false
+                # trigger (player got down and back up without shooting).
+                balls_missing = self.before_balls - set(current_labels)
+                balls_moved = self._check_motion(current_positions)
+                if not balls_missing and not balls_moved:
+                    print("False trigger — no balls moved or missing, ignoring.")
+                    self.before_balls = set(current_labels)
+                    self.before_positions = dict(current_positions)
+                    self.state = "idle"
+                    self.settle_count = 0
+                    self.prev_positions = {}
+                    self._reset_shot_tracking()
+                    return
+
                 self._save_undo_snapshot()
                 self._process_shot(current_labels)
                 # Reset snapshots to post-shot table state so we don't
@@ -421,6 +749,7 @@ class GameState:
                 self.before_balls = set(current_labels)
                 self.before_positions = dict(current_positions)
                 self.state = "idle"
+                self._reset_shot_tracking()
 
     def _check_motion(self, current_positions):
         """Return True if any ball moved significantly from the before snapshot."""
@@ -435,59 +764,101 @@ class GameState:
         return False
 
     def _check_stable(self, current_positions):
-        """Return True if all tracked balls moved < 5px from last frame."""
+        """Return True if no balls disappeared and all moved < 3px from last frame."""
+        if not self.prev_positions and not current_positions:
+            return True  # No balls visible in either frame — table is empty, that's stable.
         if not self.prev_positions:
+            return False
+
+        # A ball that was visible last frame is now gone — likely pocketed mid-settle.
+        if set(self.prev_positions.keys()) - set(current_positions.keys()):
             return False
 
         for label, (cx, cy) in current_positions.items():
             if label in self.prev_positions:
                 px, py = self.prev_positions[label]
-                if np.sqrt((cx - px) ** 2 + (cy - py) ** 2) >= 5:
+                if np.sqrt((cx - px) ** 2 + (cy - py) ** 2) >= 3:
                     return False
         return True
 
     def _process_shot(self, current_balls):
-        """Compare before/after snapshots, update scores, switch turns."""
+        """Process a completed shot under 9-ball rules.
+
+        Rules applied:
+        1. Make a ball, no scratch → keep shooting.
+        2. Miss (nothing pocketed) → turn switches.
+        3. Scratch (cue ball pocketed) → turn switches, ball in hand.
+        4. Scratch + 9-ball pocketed → 9-ball spotted back, turn switches.
+        5. 9-ball pocketed legally → current player wins.
+        """
         after_balls = set(current_balls)
         pocketed = self.before_balls - after_balls
+
+        # Never re-pocket balls already marked as pocketed.
+        already_pocketed = {l for l, (s, _) in self.ball_status.items() if s == "pocketed"}
+        pocketed = pocketed - already_pocketed
+
         # Ghost balls: restored by undo but still invisible to tracker.
-        # If they're still not visible after a real shot, they're pocketed.
         if self._ghost_balls:
             still_missing = self._ghost_balls - after_balls
             pocketed = pocketed | still_missing
             self._ghost_balls.clear()
 
-        # Determine pocket names for pocketed balls (best-effort).
-        pocketed_info = []
-        for label in pocketed:
-            pocket_name = self._nearest_pocket(label)
-            pocketed_info.append((label, pocket_name))
-
         is_scratch = "0" in pocketed
-        # Filter out cue ball from scored pockets.
-        scored = [(l, p) for l, p in pocketed_info if l != "0"]
+        is_foul = is_scratch or self.foul_type == "wrong_ball"
+        scored = pocketed - {"0"}
 
-        if scored:
-            for label, pocket_name in scored:
+        # --- 9-ball specific logic ---
+
+        if is_foul:
+            if is_scratch:
+                self.ball_status["0"] = ("on_table", None)
+
+            if "9" in scored:
+                # 9-ball pocketed on a foul → 9 gets spotted back.
+                scored = scored - {"9"}
+                self.ball_status["9"] = ("on_table", None)
+                print("9-ball pocketed on foul — spotted back.")
+
+            # Other balls pocketed on a foul stay down (9-ball rules).
+            for label in sorted(scored, key=lambda x: int(x)):
                 self.scores[self.current_player].append(label)
                 self.ball_status[label] = ("pocketed", self.current_player)
-                pname = self._format_pocket(pocket_name)
+                pname = self._format_pocket(self._nearest_pocket(label))
+                print(f"Player {self.current_player} pocketed Ball {label}{pname} (on foul)")
+
+            if self.foul_type == "wrong_ball":
+                foul_reason = "wrong ball first"
+            else:
+                foul_reason = "scratch"
+            self.last_event = f"FOUL ({foul_reason}) — Player {self.current_player}"
+            if scored:
+                self.last_event += f" — Ball {', '.join(sorted(scored, key=lambda x: int(x)))} stay down"
+            print(f"FOUL ({foul_reason})! Ball in hand for opponent.")
+            self._switch_player()
+            self.ball_in_hand = True
+
+        elif scored:
+            # Balls pocketed, no scratch.
+            for label in sorted(scored, key=lambda x: int(x)):
+                self.scores[self.current_player].append(label)
+                self.ball_status[label] = ("pocketed", self.current_player)
+                pname = self._format_pocket(self._nearest_pocket(label))
                 print(f"Player {self.current_player} pocketed Ball {label}{pname}")
 
-            labels_str = ", ".join(l for l, _ in scored)
-            self.last_event = f"Player {self.current_player} pocketed Ball {labels_str}"
-
-            if is_scratch:
-                self.last_event += " (scratch!)"
-                self.ball_status["0"] = ("on_table", None)  # cue ball returns
-                print(f"Scratch! Turn switches.")
-                self._switch_player()
-        elif is_scratch:
-            self.last_event = f"Player {self.current_player} scratched"
-            self.ball_status["0"] = ("on_table", None)
-            print(f"Scratch! Turn switches.")
-            self._switch_player()
+            if "9" in scored:
+                # 9-ball pocketed legally — game over!
+                labels_str = ", ".join(sorted(scored, key=lambda x: int(x)))
+                self.last_event = f"Player {self.current_player} WINS! (9-ball pocketed)"
+                self.game_over = True
+                self.winner = self.current_player
+                print(f"*** GAME OVER — Player {self.current_player} wins! ***")
+            else:
+                labels_str = ", ".join(sorted(scored, key=lambda x: int(x)))
+                self.last_event = f"Player {self.current_player} pocketed Ball {labels_str}"
+                # 9-ball rule: make a ball, keep shooting (no turn switch).
         else:
+            # Nothing pocketed, no scratch — miss.
             self.last_event = f"Player {self.current_player} missed"
             print(f"Player {self.current_player} missed. Turn switches.")
             self._switch_player()
@@ -498,7 +869,7 @@ class GameState:
             return "undetermined"
 
         cx, cy = self.last_positions[label]
-        radius = self.table_config["pocket_radius"] * 1.5
+        radius = self.table_config["pocket_radius"] * 3.0
         best_name = "undetermined"
         best_dist = float("inf")
 
@@ -535,69 +906,16 @@ class GameState:
         self.ball_in_hand = False
         self._undo_stack = []
         self._ghost_balls = set()
-        # Clear the obstruction cache so it rebuilds.
-        _obstruction_cache.clear()
+        self.clear_count = 0
+        self.game_over = False
+        self.winner = None
+        self._reset_shot_tracking()
+        self.pending_events = []
+        # Clear the obstruction caches so they rebuild.
+        global _rail_polygon_cache, _rail_mask_cache
+        _rail_polygon_cache = None
+        _rail_mask_cache = None
         print("--- New game started ---")
-
-
-def load_model(device):
-    """Load the trained classifier and class mapping."""
-    model_path = "models/ball_classifier.pth"
-    classes_path = "models/classes.json"
-
-    if not os.path.exists(model_path) or not os.path.exists(classes_path):
-        print("Error: Model not found. Run train.py first.")
-        return None, None
-
-    with open(classes_path) as f:
-        class_mapping = json.load(f)
-
-    num_classes = len(class_mapping)
-    from torchvision import models
-    import torch.nn as nn
-
-    model = models.mobilenet_v3_small(weights=None)
-    in_features = model.classifier[0].in_features
-    model.classifier = nn.Sequential(
-        nn.Linear(in_features, 256),
-        nn.Hardswish(),
-        nn.Dropout(0.2),
-        nn.Linear(256, num_classes),
-    )
-
-    model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
-    model.to(device)
-    model.eval()
-
-    return model, class_mapping
-
-
-def classify_crop(crop_bgr, model, class_mapping, device, transform):
-    """Classify a single ball crop.
-
-    Args:
-        crop_bgr: 96x96 BGR crop from detect_balls.
-        model: Loaded PyTorch model.
-        class_mapping: Dict mapping index to class name.
-        device: torch device.
-        transform: Preprocessing transform.
-
-    Returns:
-        (class_name, confidence) tuple.
-    """
-    # Convert BGR to RGB PIL-like tensor.
-    crop_rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
-    from PIL import Image
-    pil_img = Image.fromarray(crop_rgb)
-    tensor = transform(pil_img).unsqueeze(0).to(device)
-
-    with torch.no_grad():
-        output = model(tensor)
-        probs = torch.softmax(output, dim=1)
-        conf, pred = probs.max(1)
-
-    class_name = class_mapping[str(pred.item())]
-    return class_name, conf.item()
 
 
 def draw_ball_status_panel(frame, game):
@@ -668,9 +986,15 @@ def draw_bottom_bar(frame, game):
     cv2.rectangle(overlay, (0, y0), (fw, fh), (0, 0, 0), -1)
     cv2.addWeighted(overlay, 0.7, frame, 0.3, 0, frame)
 
-    # Turn indicator.
-    turn_text = f">> Player {game.current_player}'s Turn"
-    cv2.putText(frame, turn_text, (15, y0 + 22), font, 0.6, (0, 255, 255), 2)
+    # Turn indicator / game over.
+    if game.game_over:
+        turn_text = f"** Player {game.winner} WINS! **"
+        cv2.putText(frame, turn_text, (15, y0 + 22), font, 0.6, (0, 255, 0), 2)
+    else:
+        target = game.target_ball
+        target_str = f"  (shoot at {target})" if target else ""
+        turn_text = f">> Player {game.current_player}'s Turn{target_str}"
+        cv2.putText(frame, turn_text, (15, y0 + 22), font, 0.6, (0, 255, 255), 2)
 
     # Scores.
     a_count = len(game.scores["A"])
@@ -717,6 +1041,31 @@ def draw_flash_overlay(frame, text, elapsed, duration=2.0):
     cv2.putText(frame, text, (x, y), font, font_scale, color, thickness)
 
 
+tts_enabled = True
+
+
+def announce(text):
+    """Speak text via Windows SAPI in a daemon thread (non-blocking)."""
+    if not tts_enabled:
+        return
+
+    def _speak():
+        try:
+            import pythoncom
+            pythoncom.CoInitialize()
+            import win32com.client
+            voice = win32com.client.Dispatch("SAPI.SpVoice")
+            voice.Rate = 3  # slightly faster
+            voice.Speak(text, 1)  # SVSFlagsAsync
+            # Wait for speech to finish before thread exits and COM uninits.
+            voice.WaitUntilDone(-1)
+            pythoncom.CoUninitialize()
+        except Exception:
+            pass  # TTS failure is non-critical.
+
+    threading.Thread(target=_speak, daemon=True).start()
+
+
 def play_beep(freq=880, duration_ms=150, volume=0.3):
     """Play a short beep via sounddevice, non-blocking."""
     def _beep():
@@ -731,26 +1080,11 @@ def play_beep(freq=880, duration_ms=150, volume=0.3):
 
 
 def main():
+    global tts_enabled
     parser = argparse.ArgumentParser(description="Real-time ball detection + classification")
     parser.add_argument("--camera", type=int, default=0, help="Camera index")
     parser.add_argument("--mic", type=int, default=None, help="Audio input device index for voice commands")
     args = parser.parse_args()
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}")
-
-    model, class_mapping = load_model(device)
-    if model is None:
-        return
-
-    print(f"Loaded model with classes: {list(class_mapping.values())}")
-
-    transform = transforms.Compose([
-        transforms.Resize((96, 96)),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.485, 0.456, 0.406],
-                             std=[0.229, 0.224, 0.225]),
-    ])
 
     cap = cv2.VideoCapture(args.camera, cv2.CAP_MSMF)
     if not cap.isOpened():
@@ -802,33 +1136,70 @@ def main():
     flash_text = ""
     flash_start = 0.0
 
-    print("\nRunning... Press Q to quit, N for new game, F for foul, B for ball-in-hand, U for undo.\n")
+    prev_last_event = ""
+
+    # Replay buffer setup.
+    replay_buffer = ReplayBuffer(max_frames=300)
+    replay_countdown = -1
+    prev_game_state = game.state
+    os.makedirs("replays", exist_ok=True)
+
+    print("\nRunning... Press Q to quit, N for new game, F for foul, B for ball-in-hand, U for undo, T for announcer toggle.\n")
 
     while True:
         ret, frame = cap.read()
         if not ret:
             break
 
-        # Detect balls.
+        # Detect balls (YOLO returns class + confidence in each detection).
         detections = detect_balls(frame)
 
-        # Classify each detection.
-        predictions = []
-        for _, _, _, _, crop in detections:
-            name, conf = classify_crop(crop, model, class_mapping, device, transform)
-            predictions.append((name, conf))
+        # Extract predictions from YOLO detections.
+        predictions = [(det[5], det[6]) for det in detections]
 
         # Update tracker.
         tracked = tracker.update(detections, predictions)
 
+        # Detect persons over the table (run once, reuse for drawing + game logic).
+        persons = detect_persons(frame, table_config)
+
         # Update game state machine.
-        game.update(tracker, frame)
+        prev_game_state = game.state
+        game.update(tracker, frame, person_detections=persons)
+
+        # Process real-time shot events (foul buzzer, combo announcements).
+        for event in game.pending_events:
+            if event == "wrong_ball_foul":
+                play_beep(freq=220, duration_ms=500, volume=0.5)
+                flash_text = f"FOUL — Wrong ball! Hit {game.first_contact}, target was {game.target_ball}"
+                flash_start = time.time()
+                announce(f"Foul! Wrong ball. Hit {game.first_contact} instead of {game.target_ball}")
+            elif isinstance(event, tuple) and event[0] == "combo":
+                combo_label = event[1]
+                play_beep(freq=660, duration_ms=200, volume=0.3)
+                flash_text = f"COMBO — Ball {combo_label}!"
+                flash_start = time.time()
+                announce(f"Combo! Ball {combo_label}")
+        game.pending_events.clear()
+
+        # Detect shot completion (settling -> idle) and start replay countdown.
+        if prev_game_state == "settling" and game.state == "idle":
+            replay_countdown = 90  # ~3s of aftermath at 30fps
 
         # Poll voice commands.
         while True:
             try:
                 vcmd = voice_queue.get_nowait()
                 cmd_str = vcmd.command.value
+                if cmd_str == "announcer":
+                    tts_enabled = not tts_enabled
+                    state_str = "Announcer on" if tts_enabled else "Announcer off"
+                    flash_text = state_str
+                    flash_start = time.time()
+                    play_beep()
+                    announce(state_str)
+                    print(f"Voice: [{cmd_str}] \"{vcmd.raw_text}\" -> {state_str}")
+                    continue
                 msg = game.handle_voice_command(cmd_str)
                 if cmd_str == "new_game":
                     tracker = BallTracker()
@@ -836,12 +1207,32 @@ def main():
                     flash_text = msg
                     flash_start = time.time()
                     play_beep()
+                    announce(msg)
                     print(f"Voice: [{cmd_str}] \"{vcmd.raw_text}\"")
             except queue.Empty:
                 break
 
-        # Draw ball overlays.
-        for (x, y, w, h, label, conf, tid) in tracked:
+        # Announce shot events detected by the state machine.
+        if game.last_event != prev_last_event:
+            prev_last_event = game.last_event
+            # Only announce if the change wasn't already triggered by a voice/key command
+            # (those set flash_text, so if flash just fired this frame, skip).
+            if flash_text == "" or (time.time() - flash_start) > 0.5:
+                announce(game.last_event)
+
+        # Draw person detection overlays.
+        for (x1, y1, x2, y2, conf, overlaps) in persons:
+            color = (0, 0, 255) if overlaps else (0, 140, 255)  # red if over table, orange if not
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+            label_text = f"PERSON ({conf:.0%})"
+            (tw, th), _ = cv2.getTextSize(label_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+            cv2.rectangle(frame, (x1, y1 - th - 10), (x1 + tw + 4, y1 - 2), (0, 0, 0), -1)
+            cv2.putText(frame, label_text, (x1 + 2, y1 - 6),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+
+        # Draw ball overlays (with identity resolution applied).
+        display_tracked = game.resolve_tracked(tracked)
+        for (x, y, w, h, label, conf, tid) in display_tracked:
             cv2.rectangle(frame, (x, y), (x + w, y + h), BOX_COLOR, 2)
 
             if label != "?":
@@ -883,6 +1274,17 @@ def main():
             else:
                 flash_text = ""
 
+        # Add frame to replay buffer (after all overlays are drawn).
+        replay_buffer.add_frame(frame)
+
+        # Replay countdown: save buffer when it hits zero.
+        if replay_countdown > 0:
+            replay_countdown -= 1
+        elif replay_countdown == 0:
+            replay_countdown = -1
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            replay_buffer.save(f"replays/shot_{ts}.avi")
+
         cv2.imshow("Pool Ball Detector", frame)
 
         key = cv2.waitKey(1) & 0xFF
@@ -894,21 +1296,32 @@ def main():
             flash_text = msg
             flash_start = time.time()
             play_beep()
+            announce(msg)
         elif key in (ord("f"), ord("F")):
             msg = game.handle_voice_command("foul")
             flash_text = msg
             flash_start = time.time()
             play_beep()
+            announce(msg)
         elif key in (ord("b"), ord("B")):
             msg = game.handle_voice_command("ball_in_hand")
             flash_text = msg
             flash_start = time.time()
             play_beep()
+            announce(msg)
         elif key in (ord("u"), ord("U")):
             msg = game.handle_voice_command("undo")
             flash_text = msg
             flash_start = time.time()
             play_beep()
+            announce(msg)
+        elif key in (ord("t"), ord("T")):
+            tts_enabled = not tts_enabled
+            state_str = "Announcer on" if tts_enabled else "Announcer off"
+            flash_text = state_str
+            flash_start = time.time()
+            play_beep()
+            announce(state_str)
 
     if voice_listener:
         voice_listener.stop()

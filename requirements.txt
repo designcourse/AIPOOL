@@ -4,3 +4,4 @@ torchvision
 numpy
 sounddevice
 faster-whisper
+ultralytics

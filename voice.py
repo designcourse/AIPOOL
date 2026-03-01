@@ -21,6 +21,7 @@ class CommandType(Enum):
     BALL_IN_HAND = "ball_in_hand"
     NEW_GAME = "new_game"
     UNDO = "undo"
+    ANNOUNCER = "announcer"
 
 
 @dataclass
@@ -38,6 +39,8 @@ _COMMAND_PATTERNS = [
     (CommandType.FOUL, ["foul", "fowl", "fow", "bow", "vow", "wow", "fal",
                         "fall", "file", "fou"]),
     (CommandType.UNDO, ["undo", "un do", "undo"]),
+    (CommandType.ANNOUNCER, ["announcer on", "announcer off", "toggle announcer",
+                             "voice on", "voice off", "announcer"]),
 ]
 
 
@@ -92,7 +95,8 @@ class VoiceCommandListener:
         """Load Silero VAD and faster-whisper models."""
         import torch
         self._vad_model, self._vad_utils = torch.hub.load(
-            "snakers4/silero-vad", "silero_vad", trust_repo=True
+            "snakers4/silero-vad", "silero_vad", trust_repo=True,
+            onnx=True
         )
         (self._get_speech_timestamps, _, self._read_audio,
          *_rest) = self._vad_utils
@@ -105,7 +109,8 @@ class VoiceCommandListener:
         )
         # Bias Whisper toward our expected vocabulary.
         self._whisper_prompt = (
-            "foul, ball in hand, new game, undo, re-rack, scratch, pool, billiards"
+            "foul, ball in hand, new game, undo, re-rack, scratch, pool, billiards, "
+            "announcer, announcer on, announcer off, voice on, voice off"
         )
 
     def _listener_loop(self):
